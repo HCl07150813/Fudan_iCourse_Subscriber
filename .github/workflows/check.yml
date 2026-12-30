@@ -1,6 +1,25 @@
-name: Two lectures - TXT only
+name: Two lectures - Whisper
 on:
   workflow_dispatch:
+    inputs:
+      model:
+        description: "Whisper model"
+        required: true
+        type: choice
+        default: large-v3-turbo
+        options: [large-v3-turbo, large-v3]
+      audio:
+        description: "light = 轻度降噪 | raw = 原声"
+        type: choice
+        required: true
+        default: light
+        options: [light, raw]
+      mode:
+        description: "full = 两节整课 | sample = 各抽取 03:00 到 08:00 语音，PPT 仍为全课"
+        type: choice
+        required: true
+        default: sample
+        options: [full, sample]
 permissions:
   contents: read
 concurrency:
@@ -23,38 +42,30 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Cache Python packages
-        id: cache-pip
-        uses: actions/cache@v4
-        with:
-          path: ${{ env.pythonLocation }}/lib/python*/site-packages
-          key: pip-${{ hashFiles('requirements.txt') }}
-
-      - name: Install Python dependencies
-        if: steps.cache-pip.outputs.cache-hit != 'true'
-        run: pip install -r requirements.txt
-
+      - name: Install dependencies
+        run: |
+          python -m pip install -r requirements.txt "faster-whisper==1.2.1"
+          python -m pip check
       - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg libcairo2
 
-      - name: Cache ASR models
-        id: cache-models
-        uses: actions/cache@v4
-        with:
-          path: |
-            sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/
-            silero_vad.onnx
-          key: asr-models-sense-voice-2024-07-17
-
-      - name: Download ASR models
-        if: steps.cache-models.outputs.cache-hit != 'true'
+      - name: Prepare Whisper on CPU
+        env:
+          MODEL_SIZE: ${{ inputs.model }}
+          MODEL_DIR: ${{ runner.temp }}/whisper-model
+          HF_HUB_DOWNLOAD_TIMEOUT: "180"
         run: |
-          wget -q https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2
-          tar xf sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2
-          rm sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2
-          wget -q https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx
+          python - <<'FETCH'
+          import os
+          from huggingface_hub import snapshot_download
+          from faster_whisper import WhisperModel
+          repos = {"large-v3-turbo":"dropbox-dash/faster-whisper-large-v3-turbo",
+                   "large-v3":"Systran/faster-whisper-large-v3"}
+          snapshot_download(repos[os.environ["MODEL_SIZE"]],local_dir=os.environ["MODEL_DIR"],
+                            allow_patterns=["*.json","model.bin","vocabulary.*","vocabulary.txt"])
+          FETCH
 
       - name: Cache RapidOCR models
         uses: actions/cache@v4
@@ -65,7 +76,11 @@ jobs:
       - name: Transcribe exactly two lectures and email TXT
         env:
           SELECTED_SUB_IDS: ${{ secrets.SELECTED_SUB_IDS }}
-          USE_OFFICIAL_TRANSCRIPT: "true"
+          USE_OFFICIAL_TRANSCRIPT: "false"
+          MODEL_SIZE: ${{ inputs.model }}
+          MODEL_DIR: ${{ runner.temp }}/whisper-model
+          AUDIO_MODE: ${{ inputs.audio }}
+          RUN_MODE: ${{ inputs.mode }}
           StuId: ${{ secrets.STUID }}
           UISPsw: ${{ secrets.UISPSW }}
           UIS_TOTP_SECRET: ${{ secrets.UIS_TOTP_SECRET }}
@@ -80,6 +95,105 @@ jobs:
           import main as app
           from src.runtime import config as cfg
 
+          import re
+          import numpy as np
+          from faster_whisper import WhisperModel
+
+          MODEL = os.environ.get("MODEL_SIZE","large-v3-turbo")
+          SAMPLE = os.environ.get("RUN_MODE") == "sample"
+          PROMPT = "有机化学课堂，简体中文。吡啶、孤对电子、芳香性、亲电取代、呋喃、半缩醛羟基、糖苷键、还原糖、费歇尔投影式、氨基酸、等电点、肽键、亲核进攻、羰基、质子转移、内酯、反应机理。"
+
+          def stamp(t):
+              t = max(0,int(t))
+              return f"{t//3600:02d}:{t//60%60:02d}:{t%60:02d}"
+
+          CLEAN = os.environ.get("AUDIO_MODE","light") == "light"
+
+          def clean_audio(samples):
+              """16 kHz mono. Conservative noise reduction with 50% overlap and gain cap."""
+              n, hop = 512, 256
+              window = np.sqrt(np.hanning(n+1)[:-1]).astype("float32")
+              freq = np.fft.rfftfreq(n,1/16000)
+              hp = 1/np.sqrt(1+(75/np.maximum(freq,1))**4)
+              padded = np.pad(samples,(hop,n-len(samples)%hop))
+              frames = np.lib.stride_tricks.sliding_window_view(padded,n)[::hop]
+              out = np.zeros_like(padded)
+              for start in range(0,len(frames),1024):
+                  group = frames[start:start+1024]
+                  spec = np.fft.rfft(group*window,axis=1)
+                  mag = np.abs(spec)
+                  noise = np.percentile(mag,12,axis=0)
+                  gain = np.clip(1-0.75*noise/(mag+1e-8),0.60,1.0)
+                  restored = np.fft.irfft(spec*gain*hp,n=n,axis=1)*window
+                  for parity in (0,1):
+                      flat = restored[parity::2].reshape(-1)
+                      i = (start+parity)*hop
+                      out[i:i+len(flat)] += flat
+              out = out[hop:hop+len(samples)]
+              level = np.percentile(np.abs(out[::8]),99.5)
+              if level>0.005:
+                  out *= min(4.0,0.65/level)
+              return np.clip(out,-1,1)
+
+          class AudioFailure(RuntimeError):
+              pass
+
+          class WhisperASR:
+              def __init__(self):
+                  self.model = WhisperModel(os.environ["MODEL_DIR"], device="cpu",
+                      compute_type="int8", cpu_threads=max(1,min(8,os.cpu_count() or 2)),
+                      num_workers=1, local_files_only=True)
+
+              def transcribe_tail(self, audio_path, ffmpeg_proc, stderr_chunks):
+                  if ffmpeg_proc.wait(timeout=3600) != 0:
+                      raise AudioFailure("ffmpeg")
+                  size = os.path.getsize(audio_path)
+                  if size < 64000 or size % 4:
+                      raise AudioFailure("empty audio")
+                  duration = size / 64000
+                  m = re.search(rb"Duration:\s*(\d+):(\d+):([\d.]+)", b"".join(stderr_chunks))
+                  if m and duration < .9*(int(m[1])*3600+int(m[2])*60+float(m[3])):
+                      raise AudioFailure("incomplete audio")
+                  audio = np.memmap(audio_path, dtype="<f4", mode="r")
+                  start = 180 if SAMPLE and duration >= 480 else 0
+                  stop = min(duration,start+300) if SAMPLE else duration
+                  print(f"Whisper {MODEL} | {stamp(start)} – {stamp(stop)}",file=sys.stderr)
+                  records = []
+                  checkpoint = start+300
+                  # Limit VAD and feature-extraction memory. Cut near a quiet 200 ms window.
+                  offset = start*16000
+                  finish = min(len(audio),round(stop*16000))
+                  while offset < finish:
+                      end = min(finish,offset+600*16000)
+                      if end < finish:
+                          zone = audio[end-5*16000:end].reshape(-1,3200)
+                          end -= 5*16000
+                          end += int(np.argmin(np.mean(zone*zone,axis=1)))*3200+1600
+                      samples = np.array(audio[offset:end],dtype=np.float32,copy=True)
+                      if CLEAN:
+                          samples = clean_audio(samples)
+                      segs, _ = self.model.transcribe(samples, language="zh", task="transcribe",
+                          initial_prompt=PROMPT, condition_on_previous_text=False,
+                          temperature=0.0, beam_size=3, vad_filter=True,
+                          vad_parameters=dict(min_silence_duration_ms=700,speech_pad_ms=300))
+                      for s in segs:
+                          t = offset/16000 + s.start
+                          if t >= checkpoint:
+                              print("已识别至 "+stamp(t),file=sys.stderr)
+                              checkpoint = t+300
+                          if s.text.strip():
+                              records.append(dict(start_ms=round(t*1000),
+                                  end_ms=round((offset/16000+s.end)*1000),text=s.text.strip()))
+                      offset=end
+                  if not records:
+                      raise AudioFailure("no speech")
+                  lines=["音频：轻度降噪" if CLEAN else "音频：原声",f"模型：Whisper {MODEL}  |  识别范围 {stamp(start)} 至 {stamp(stop)}",
+                         "时间对应原录播。专业术语和反应条件请对照课件核实。"]
+                  for item in records:
+                      lines.append("["+stamp(item["start_ms"]/1000)+"] "+item["text"])
+                  return "\n".join(lines), records
+
+
           def select(lectures, ids):
               wanted = [s.strip() for s in ids.split(",")]
               if len(wanted) != 2 or len(set(wanted)) != 2 or not all(s.isascii() and s.isdigit() for s in wanted):
@@ -90,24 +204,28 @@ jobs:
               return [available[s] for s in wanted]
 
           class TextOnly(app.LectureRunner):
+              def _try_official_transcript(self, *args, **kwargs):
+                  # No fallback to the same subtitle source, even if audio is missing.
+                  return None
+
               def _summarize(self, sub_id, course_title, transcript, transcript_segments):
                   pages = self._db.get_done_ppt_pages(sub_id)
-                  blocks = ["【课堂转录】", transcript.strip(), "【PPT 识别文字】"]
+                  blocks = ["【课堂转录】", transcript.strip(), "【全课 PPT 识别文字】"]
                   if not pages:
                       blocks.append("没有可用的 PPT 识别文字。")
                   for p in pages:
                       seconds = int(p.get("created_sec") or 0)
-                      blocks.append(f"第 {p['page_num']} 页 · {seconds//60:02d}:{seconds%60:02d}\n{p['text']}")
+                      blocks.append(f"第 {p['page_num']} 页 · {stamp(seconds)}\n{p['text']}")
                   return "\n\n".join(blocks)
 
           def deliver(results):
               message = EmailMessage()
               message['From'] = cfg.SMTP_EMAIL
               message['To'] = cfg.RECEIVER_EMAIL
-              message['Subject'] = f"iCourse 课堂转录与 PPT 文字（{len(results)}/2）"
+              message['Subject'] = f"Whisper {MODEL} {'样本转录' if SAMPLE else '整课转录'}与 PPT 文字（{len(results)}/2）"
               message.set_content("附件为自动识别原文。化学式、反应条件和专有名词请对照课件核实。")
               for sid, body in results:
-                  message.add_attachment(body, subtype="plain", charset="utf-8", filename=f"lecture-{sid}.txt")
+                  message.add_attachment(body, subtype="plain", charset="utf-8", filename=f"whisper-{sid}-{MODEL}-{'light' if CLEAN else 'raw'}-{'sample' if SAMPLE else 'full'}.txt" )
               with smtplib.SMTP_SSL(cfg.SMTP_HOST, cfg.SMTP_PORT, timeout=90, context=ssl.create_default_context()) as mail:
                   mail.login(cfg.SMTP_EMAIL, cfg.SMTP_PASSWORD)
                   mail.send_message(message, from_addr=cfg.SMTP_EMAIL, to_addrs=[cfg.RECEIVER_EMAIL])
@@ -116,6 +234,8 @@ jobs:
               if len(cfg.COURSE_IDS) != 1 or not all((cfg.SMTP_EMAIL, cfg.RECEIVER_EMAIL, cfg.SMTP_PASSWORD,
                       cfg.STUDENT_ID, cfg.PASSWORD, cfg.TOTP_SECRET)):
                   raise SystemExit("请检查课程、UIS 和邮箱 Secrets。")
+              cfg.USE_OFFICIAL_TRANSCRIPT = False
+              asr = WhisperASR()
               cid = cfg.COURSE_IDS[0]
               client = app.ICourseClient(app.login_with_retry(max_attempts=2))
               detail = client.get_course_detail(cid)
@@ -127,7 +247,7 @@ jobs:
               scheduler = app.Scheduler(reporter=reporter)
               results = []
               try:
-                  runner = TextOnly(client, db, scheduler, app.Transcriber(), None, reporter)
+                  runner = TextOnly(client, db, scheduler, asr, None, reporter)
                   for index, lecture in enumerate(chosen, 1):
                       sid = str(lecture["sub_id"])
                       name = lecture.get("sub_title") or sid
@@ -138,6 +258,8 @@ jobs:
                           app._check_session(client)
                           runner.prefetch_first(cid, sid)
                           body = runner.run(cid, title, lecture, next_info=None)
+                          if not body:
+                              print("未能取得有效音频或转录，未使用旧字幕。",file=sys.stderr)
                           if body:
                               results.append((sid, f"{title} · {name} {date}\n\n{body}"))
                       except Exception as exc:
