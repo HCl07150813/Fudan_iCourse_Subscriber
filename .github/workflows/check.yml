@@ -1,22 +1,22 @@
-name: iCourse Check
-
+name: Two lectures - TXT only
 on:
-  schedule:
-    # Every day at 19:36 BTC (UTC + 8)
-    # 设计这个奇怪的时间是为了避免整点时的github队列峰值，避免排队过久。
-    - cron: "36 11 * * *"
   workflow_dispatch:
-
 permissions:
-  contents: write
+  contents: read
+concurrency:
+  group: two-lectures
+  cancel-in-progress: false
 
 jobs:
   check:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 360
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -38,15 +38,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg libcairo2
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: "npm"
-
-      - name: Install local math renderer
-        run: npm ci --omit=dev
 
       - name: Cache ASR models
         id: cache-models
@@ -71,201 +62,102 @@ jobs:
           path: ~/.cache/rapidocr
           key: rapidocr-onnx-default-v1
 
-      - name: Fetch database from data branch
-        run: |
-          mkdir -p data
-          # Force-fetch (+refspec) so non-fast-forward updates from
-          # force-pushed data branches are picked up (shallow clone
-          # otherwise refuses to overwrite the stale tracking ref).
-          git fetch --depth=1 origin "+refs/heads/data:refs/remotes/origin/data" 2>/dev/null \
-            || { echo "No data branch, starting fresh."; exit 0; }
-          # Use ls-tree (reads tree directly) instead of cat-file
-          # (requires fetched blobs) in case the shallow clone hasn't
-          # fetched every blob object yet.
-          git ls-tree origin/data --name-only data/ | grep -q . \
-            || { echo "No database found on data branch, starting fresh."; exit 0; }
-          # Determine format from tree listing (ls-tree reads tree
-          # objects directly without needing the blobs fetched).
-          files=$(git ls-tree origin/data --name-only data/ | tr '\n' ' ')
-          echo "Data branch files: $files"
-          if echo "$files" | grep -q "icourse-index.enc"; then
-            mkdir -p data/sharded/shards
-            git show origin/data:data/icourse-index.enc > data/sharded/icourse-index.enc
-            shard_paths=$(git ls-tree -r --name-only origin/data | grep '^data/shards/' || true)
-            for path in $shard_paths; do
-              base=$(basename "$path")
-              git show "origin/data:$path" > "data/sharded/shards/$base"
-            done
-            echo "Loaded $(ls data/sharded/shards 2>/dev/null | wc -l) shard(s)."
-          elif echo "$files" | grep -q "icourse.db.gz.enc"; then
-            git show origin/data:data/icourse.db.gz.enc > data/icourse.db.gz.enc
-            echo "Loaded legacy compressed database."
-          elif echo "$files" | grep -q "icourse.db.enc"; then
-            git show origin/data:data/icourse.db.enc > data/icourse.db.enc
-            echo "Loaded legacy uncompressed database."
-          else
-            echo "No database found on data branch, starting fresh."
-          fi
-
-      - name: Decode database
-        if: hashFiles('data/sharded/icourse-index.enc', 'data/icourse.db.gz.enc', 'data/icourse.db.enc') != ''
+      - name: Transcribe exactly two lectures and email TXT
         env:
-          STUID: ${{ secrets.STUID }}
-          UISPSW: ${{ secrets.UISPSW }}
-          DASHSCOPE_API_KEY: ${{ secrets.DASHSCOPE_API_KEY }}
-          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
-        run: |
-          if [ -f data/sharded/icourse-index.enc ]; then
-            # Sharded format — always v2.
-            python scripts/db_shard.py reassemble data/sharded data/icourse.db
-            echo "Reassembled sharded database."
-            exit 0
-          fi
-
-          # Legacy single-file path (one-time migration on first sharded run).
-          NEW_KEY=$(printf '%s' "ICSv2:${STUID}:${UISPSW}" | sha256sum | cut -d' ' -f1)
-          LEGACY_KEY="${STUID}${UISPSW}${DASHSCOPE_API_KEY}${SMTP_PASSWORD}"
-
-          decrypt_blob() {
-            local in_path="$1"
-            local out_path="$2"
-            if openssl enc -aes-256-cbc -d -pbkdf2 -iter 100000 \
-                 -in "$in_path" -out "$out_path" \
-                 -pass pass:"$NEW_KEY" 2>/dev/null; then
-              echo "v2"
-              return 0
-            fi
-            if openssl enc -aes-256-cbc -d -pbkdf2 \
-                 -in "$in_path" -out "$out_path" \
-                 -pass pass:"$LEGACY_KEY" 2>/dev/null; then
-              echo "legacy"
-              return 0
-            fi
-            return 1
-          }
-
-          if [ -f data/icourse.db.gz.enc ]; then
-            if VER=$(decrypt_blob data/icourse.db.gz.enc data/icourse.db.gz); then
-              gzip -d data/icourse.db.gz
-              echo "Legacy compressed DB decrypted ($VER)."
-            else
-              echo "::warning::Decryption failed (both keys). Starting with fresh database."
-              rm -f data/icourse.db data/icourse.db.gz
-            fi
-          elif [ -f data/icourse.db.enc ]; then
-            if VER=$(decrypt_blob data/icourse.db.enc data/icourse.db); then
-              echo "Legacy uncompressed DB decrypted ($VER)."
-            else
-              echo "::warning::Decryption failed (both keys). Starting with fresh database."
-              rm -f data/icourse.db
-            fi
-          fi
-
-      - name: Record database state
-        id: db-before
-        run: |
-          if [ -f data/icourse.db ]; then
-            echo "hash=$(md5sum data/icourse.db | cut -d' ' -f1)" >> $GITHUB_OUTPUT
-          else
-            echo "hash=none" >> $GITHUB_OUTPUT
-          fi
-
-      - name: Run
-        timeout-minutes: 350
-        env:
+          SELECTED_SUB_IDS: ${{ secrets.SELECTED_SUB_IDS }}
+          USE_OFFICIAL_TRANSCRIPT: "true"
           StuId: ${{ secrets.STUID }}
           UISPsw: ${{ secrets.UISPSW }}
           UIS_TOTP_SECRET: ${{ secrets.UIS_TOTP_SECRET }}
           COURSE_IDS: ${{ secrets.COURSE_IDS }}
-          CRAWL_TERM: ${{ secrets.CRAWL_TERM }}
           SMTP_EMAIL: ${{ secrets.SMTP_EMAIL }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           RECEIVER_EMAIL: ${{ secrets.RECEIVER_EMAIL }}
-          DASHSCOPE_API_KEY: ${{ secrets.DASHSCOPE_API_KEY }}
-          DASHSCOPE_BASE_URL: ${{ secrets.DASHSCOPE_BASE_URL }}
-          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
-          DEEPSEEK_BASE_URL: ${{ secrets.DEEPSEEK_BASE_URL }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          GEMINI_BASE_URL: ${{ secrets.GEMINI_BASE_URL }}
-          CUSTOM_PROVIDER_1_API_KEY: ${{ secrets.CUSTOM_PROVIDER_1_API_KEY }}
-          CUSTOM_PROVIDER_2_API_KEY: ${{ secrets.CUSTOM_PROVIDER_2_API_KEY }}
-        run: python -u main.py
-
-      - name: Deploy database to data branch
-        if: always()
-        env:
-          STUID: ${{ secrets.STUID }}
-          UISPSW: ${{ secrets.UISPSW }}
-          COURSE_IDS: ${{ secrets.COURSE_IDS }}
-          # Persisted by the sharder into meta('subscribed_course_ids')
-          # so single_run.yml / delete_course.yml (which run with a
-          # different or no COURSE_IDS) still know the user's real
-          # subscription and don't reclassify everything as cold.
-          SUBSCRIBED_COURSE_IDS: ${{ secrets.COURSE_IDS }}
-          DASHSCOPE_API_KEY: ${{ secrets.DASHSCOPE_API_KEY }}
-          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if [ ! -f data/icourse.db ]; then
-            echo "No database file, skipping."
-            exit 0
-          fi
+          python -u - <<'PYTHON' > /dev/null
+          import os, ssl, smtplib, sys
+          from email.message import EmailMessage
+          import main as app
+          from src.runtime import config as cfg
 
-          # Persist even an empty list; the snapshot time lets the editor
-          # distinguish current data from an older encrypted database.
-          export SUBSCRIPTION_SNAPSHOT_AT=$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)
-          python scripts/sync_subscription_meta.py data/icourse.db
-          AFTER=$(md5sum data/icourse.db | cut -d' ' -f1)
-          if [ "$AFTER" = "${{ steps.db-before.outputs.hash }}" ]; then
-            echo "Database unchanged, skipping commit."
-            exit 0
-          fi
+          def select(lectures, ids):
+              wanted = [s.strip() for s in ids.split(",")]
+              if len(wanted) != 2 or len(set(wanted)) != 2 or not all(s.isascii() and s.isdigit() for s in wanted):
+                  raise ValueError("SELECTED_SUB_IDS")
+              available = {str(x["sub_id"]): x for x in lectures if x.get("has_playback")}
+              if not all(s in available for s in wanted):
+                  raise LookupError("Missing playback")
+              return [available[s] for s in wanted]
 
-          # Pull the latest remote shards (a concurrent run may have written
-          # new data) and merge our local changes in before re-sharding.
-          git fetch origin data --depth=1 2>/dev/null || echo "No data branch yet."
-          DEPLOY_DB=data/icourse.db
-          if git rev-parse origin/data >/dev/null 2>&1 && \
-             git cat-file -e origin/data:data/icourse-index.enc 2>/dev/null; then
-            rm -rf data/remote_sharded
-            mkdir -p data/remote_sharded/shards
-            git show origin/data:data/icourse-index.enc > data/remote_sharded/icourse-index.enc
-            shard_paths=$(git ls-tree -r --name-only origin/data | grep '^data/shards/' || true)
-            for path in $shard_paths; do
-              base=$(basename "$path")
-              git show "origin/data:$path" > "data/remote_sharded/shards/$base"
-            done
-            python scripts/db_shard.py reassemble data/remote_sharded data/remote.db
-            echo "Merging local changes into latest remote..."
-            python scripts/merge_db.py data/icourse.db data/remote.db
-            DEPLOY_DB=data/remote.db
-          fi
+          class TextOnly(app.LectureRunner):
+              def _summarize(self, sub_id, course_title, transcript, transcript_segments):
+                  pages = self._db.get_done_ppt_pages(sub_id)
+                  blocks = ["【课堂转录】", transcript.strip(), "【PPT 识别文字】"]
+                  if not pages:
+                      blocks.append("没有可用的 PPT 识别文字。")
+                  for p in pages:
+                      seconds = int(p.get("created_sec") or 0)
+                      blocks.append(f"第 {p['page_num']} 页 · {seconds//60:02d}:{seconds%60:02d}\n{p['text']}")
+                  return "\n\n".join(blocks)
 
-          python scripts/sync_subscription_meta.py "$DEPLOY_DB"
+          def deliver(results):
+              message = EmailMessage()
+              message['From'] = cfg.SMTP_EMAIL
+              message['To'] = cfg.RECEIVER_EMAIL
+              message['Subject'] = f"iCourse 课堂转录与 PPT 文字（{len(results)}/2）"
+              message.set_content("附件为自动识别原文。化学式、反应条件和专有名词请对照课件核实。")
+              for sid, body in results:
+                  message.add_attachment(body, subtype="plain", charset="utf-8", filename=f"lecture-{sid}.txt")
+              with smtplib.SMTP_SSL(cfg.SMTP_HOST, cfg.SMTP_PORT, timeout=90, context=ssl.create_default_context()) as mail:
+                  mail.login(cfg.SMTP_EMAIL, cfg.SMTP_PASSWORD)
+                  mail.send_message(message, from_addr=cfg.SMTP_EMAIL, to_addrs=[cfg.RECEIVER_EMAIL])
 
-          # Re-shard the merged DB and stage to a clean tree for force-push.
-          rm -rf data/sharded_out
-          mkdir -p data/sharded_out
-          python scripts/db_shard.py shard "$DEPLOY_DB" data/sharded_out
+          def run():
+              if len(cfg.COURSE_IDS) != 1 or not all((cfg.SMTP_EMAIL, cfg.RECEIVER_EMAIL, cfg.SMTP_PASSWORD,
+                      cfg.STUDENT_ID, cfg.PASSWORD, cfg.TOTP_SECRET)):
+                  raise SystemExit("请检查课程、UIS 和邮箱 Secrets。")
+              cid = cfg.COURSE_IDS[0]
+              client = app.ICourseClient(app.login_with_retry(max_attempts=2))
+              detail = client.get_course_detail(cid)
+              chosen = select(detail["lectures"], os.environ.get("SELECTED_SUB_IDS",""))
+              db = app.Database(":memory:")
+              title = detail["title"]
+              db.upsert_course(cid, title, detail.get("teacher") or "")
+              reporter = app.Reporter()
+              scheduler = app.Scheduler(reporter=reporter)
+              results = []
+              try:
+                  runner = TextOnly(client, db, scheduler, app.Transcriber(), None, reporter)
+                  for index, lecture in enumerate(chosen, 1):
+                      sid = str(lecture["sub_id"])
+                      name = lecture.get("sub_title") or sid
+                      date = lecture.get("date") or ""
+                      db.insert_lecture(sid, cid, name, date)
+                      print(f"正在处理第 {index}/2 节", file=sys.stderr, flush=True)
+                      try:
+                          app._check_session(client)
+                          runner.prefetch_first(cid, sid)
+                          body = runner.run(cid, title, lecture, next_info=None)
+                          if body:
+                              results.append((sid, f"{title} · {name} {date}\n\n{body}"))
+                      except Exception as exc:
+                          print(f"第 {index} 节失败：{type(exc).__name__}", file=sys.stderr)
+                      finally:
+                          scheduler.image_cache.discard(sid)
+                          scheduler.audio_downloader.release(sid)
+              finally:
+                  scheduler.shutdown()
+              if results:
+                  deliver(results)
+              if len(results) != 2:
+                  raise SystemExit(f"仅成功 {len(results)}/2 节，已发送可用结果。")
+              print("两份转录已提交给邮件服务器。", file=sys.stderr)
 
-          rm -rf /tmp/db_deploy
-          mkdir -p /tmp/db_deploy/data/shards
-          cp data/sharded_out/icourse-index.enc /tmp/db_deploy/data/
-          cp data/sharded_out/shards/*.db.gz.enc /tmp/db_deploy/data/shards/
-          cd /tmp/db_deploy
-
-          git init -q
-          git checkout -q -b data
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/
-          git commit -q -m "chore: update encrypted database (sharded v2)"
-          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${{ github.repository }}.git"
-          git push --force origin data
-
-  request-cleanup:
-    needs: check
-    if: ${{ always() }}
-    permissions:
-      actions: write
-    uses: ./.github/workflows/request-cleanup.yml
+          if __name__ == "__main__":
+              try:
+                  run()
+              except (ValueError, LookupError) as exc:
+                  sys.exit("请检查课程编号、两个课次编号和回放权限。错误类型 " + type(exc).__name__)
+              except Exception as exc:
+                  sys.exit("运行失败，请检查登录和 SMTP 设置。错误类型 " + type(exc).__name__)
+          PYTHON
