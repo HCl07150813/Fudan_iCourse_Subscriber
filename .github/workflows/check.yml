@@ -1,4 +1,4 @@
-name: Two lectures - Whisper v2
+name: Multi lectures - Whisper v3
 on:
   workflow_dispatch:
     inputs:
@@ -15,7 +15,7 @@ on:
         default: light
         options: [light, raw]
       mode:
-        description: "full = 两节整课 | sample = 各抽取 03:00 到 08:00 语音，PPT 仍为全课"
+        description: "full = 全部所选回放 | sample = 各抽取 03:00 到 08:00 语音，PPT 仍为全课"
         type: choice
         required: true
         default: sample
@@ -82,7 +82,7 @@ jobs:
           from faster_whisper import WhisperModel
           WhisperModel(os.environ["MODEL_DIR"], device="cpu", compute_type="int8", local_files_only=True)
           VERIFY
-      - name: Transcribe exactly two lectures and email TXT
+      - name: Transcribe selected lectures and email TXT
         env:
           SELECTED_SUB_IDS: ${{ secrets.SELECTED_SUB_IDS }}
           USE_OFFICIAL_TRANSCRIPT: "false"
@@ -231,7 +231,7 @@ jobs:
 
           def select(lectures, ids):
               wanted = [s.strip() for s in ids.split(",")]
-              if len(wanted) != 2 or len(set(wanted)) != 2 or not all(s.isascii() and s.isdigit() for s in wanted):
+              if len(set(wanted)) != len(wanted) or not all(s.isascii() and s.isdigit() for s in wanted):
                   raise ValueError("SELECTED_SUB_IDS")
               available = {str(x["sub_id"]): x for x in lectures if x.get("has_playback")}
               if not all(s in available for s in wanted):
@@ -254,11 +254,11 @@ jobs:
                       blocks.append(f"第 {p['page_num']} 页 · {stamp(seconds)}\n{p['text']}")
                   return "\n\n".join(blocks)
 
-          def deliver(results):
+          def deliver(results, total):
               message = EmailMessage()
               message['From'] = cfg.SMTP_EMAIL
               message['To'] = cfg.RECEIVER_EMAIL
-              message['Subject'] = f"Whisper {MODEL} {'样本转录' if SAMPLE else '整课转录'}与 PPT 文字（{len(results)}/2）"
+              message['Subject'] = f"Whisper {MODEL} {'样本转录' if SAMPLE else '整课转录'}与 PPT 文字（{len(results)}/{total}）"
               message.set_content("附件为自动识别原文。化学式、反应条件和专有名词请对照课件核实。")
               for sid, body in results:
                   message.add_attachment(body, subtype="plain", charset="utf-8", filename=f"whisper-{sid}-{MODEL}-{'light' if CLEAN else 'raw'}-{'sample' if SAMPLE else 'full'}.txt" )
@@ -281,7 +281,7 @@ jobs:
               client = app.ICourseClient(app.login_with_retry(max_attempts=1))
               progress("获取课程列表")
               detail = client.get_course_detail(cid)
-              progress("匹配指定的两个课次")
+              progress("匹配指定的课次")
               chosen = select(detail["lectures"], os.environ.get("SELECTED_SUB_IDS",""))
               progress("初始化转录与 PPT 识别")
               db = app.Database(":memory:")
@@ -297,7 +297,7 @@ jobs:
                       name = lecture.get("sub_title") or sid
                       date = lecture.get("date") or ""
                       db.insert_lecture(sid, cid, name, date)
-                      print(f"正在处理第 {index}/2 节", file=sys.stderr, flush=True)
+                      print(f"正在处理第 {index}/{len(chosen)} 节", file=sys.stderr, flush=True)
                       try:
                           progress("检查会话")
                           app._check_session(client)
@@ -317,10 +317,10 @@ jobs:
               finally:
                   scheduler.shutdown()
               if results:
-                  deliver(results)
-              if len(results) != 2:
-                  raise SystemExit(f"仅成功 {len(results)}/2 节，已发送可用结果。")
-              print("两份转录已提交给邮件服务器。", file=sys.stderr)
+                  deliver(results, len(chosen))
+              if len(results) != len(chosen):
+                  raise SystemExit(f"成功 {len(results)}/{len(chosen)} 节。")
+              print("全部转录已提交给邮件服务器。", file=sys.stderr)
 
           if __name__ == "__main__":
               try:
